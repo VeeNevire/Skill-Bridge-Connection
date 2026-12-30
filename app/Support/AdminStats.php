@@ -9,6 +9,7 @@ use App\Models\ContentReport;
 use App\Models\MentorProfile;
 use App\Models\Opportunity;
 use App\Models\Organization;
+use App\Models\ScrapeRun;
 use App\Models\ScrapeSource;
 use App\Models\User;
 use Illuminate\Support\Carbon;
@@ -28,7 +29,9 @@ class AdminStats
     /**
      * Pending counts for the sidebar badges, plus scraper health for its status dot.
      *
-     * @return array{verification: int, moderation: int, reports: int, scraperFailing: int, scraperLastRunAt: string|null}
+     * Also lists scraper runs in progress; the job flushes this cache whenever a run is queued, starts or ends.
+     *
+     * @return array{verification: int, moderation: int, reports: int, scraperFailing: int, scraperLastRunAt: string|null, scraperRunning: array<int, string>, scraperQueued: int}
      */
     public static function badges(): array
     {
@@ -38,6 +41,9 @@ class AdminStats
             'reports' => ContentReport::query()->where('status', ReportStatus::Open)->count(),
             'scraperFailing' => ScrapeSource::query()->where('is_active', true)->where('last_status', 'gagal')->count(),
             // max() returns the raw column; send ISO 8601 so the browser reads the timezone right.
+            'scraperRunning' => ScrapeSource::query()->whereHas('runs', fn ($query) => $query->active()->where('status', 'berjalan'))
+                ->orderBy('name')->get(['name'])->map(fn (ScrapeSource $source) => $source->name)->values()->all(),
+            'scraperQueued' => ScrapeRun::query()->active()->where('status', 'antre')->count(),
             'scraperLastRunAt' => ($last = ScrapeSource::query()->max('last_run_at')) ? Carbon::parse($last)->toIso8601String() : null,
         ]);
     }

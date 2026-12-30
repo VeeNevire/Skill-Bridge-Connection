@@ -46,7 +46,7 @@ class DiscoveredSiteController extends Controller
         $approve = $request->validate(['is_approved' => ['required', 'boolean']])['is_approved'];
 
         if ($approve) {
-            RunScraper::dispatch($discoveredSite->approveAsSource());
+            RunScraper::enqueue($discoveredSite->approveAsSource());
             AuditLog::record($request->user(), 'site.approval', "menyetujui website {$discoveredSite->name} sebagai sumber scraper", $discoveredSite);
 
             return back()->with('success', "{$discoveredSite->name} masuk scraper {$discoveredSite->type->label()}. Data sedang ditarik.");
