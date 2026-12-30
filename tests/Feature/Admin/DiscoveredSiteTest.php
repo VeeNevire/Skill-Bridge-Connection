@@ -76,7 +76,8 @@ test('approving a site makes it a scraper source and unapproving pauses it', fun
         ->and($source->keywords)->toContain('magang.test')
         ->and($source->is_active)->toBeTrue()
         ->and($site->fresh()->scrape_source_id)->toBe($source->id);
-    Queue::assertPushed(RunScraper::class, 2);
+    // Re-approving while the first run is still queued does not queue a duplicate.
+    Queue::assertPushed(RunScraper::class, 1);
 
     $this->actingAs($admin)->patch(route('admin.scrapers.sites.update', $site), ['is_approved' => false]);
     expect($source->fresh()->is_active)->toBeFalse();

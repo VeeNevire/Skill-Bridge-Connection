@@ -1,5 +1,5 @@
 import { Head, router, useForm } from '@inertiajs/react';
-import { ExternalLink, Eye, Globe, Pencil, Play, Plus, Sparkles, Trash2 } from 'lucide-react';
+import { CalendarClock, ExternalLink, Eye, Globe, History, LoaderCircle, Pencil, Play, Plus, Sparkles, Trash2 } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import type { FormEvent, ReactNode } from 'react';
 import { AdminLayout } from '@/components/admin/admin-layout';
@@ -7,7 +7,7 @@ import { Badge, EmptyState, Modal, PageHeader, Pagination, SearchInput, formatDa
 import { Panel } from '@/components/dashboard/panel';
 import { xsrfToken } from '@/lib/utils';
 import admin from '@/routes/admin';
-import type { ManagedOpportunityRow, Paginated, ScrapeSourceRow } from '@/types';
+import type { ManagedOpportunityRow, Paginated, ScrapeRunRow, ScrapeSourceRow } from '@/types';
 
 type Type = ScrapeSourceRow['type'];
 type Props = {
@@ -16,10 +16,16 @@ type Props = {
     opportunities: Paginated<ManagedOpportunityRow>;
     filters: { q?: string | null; per_page?: number | null };
     categories: { id: number; name: string }[];
+    runs: ScrapeRunRow[];
+    runStats: Partial<Record<ScrapeRunRow['status'], number>>;
 };
 type PreviewItem = { title: string; url: string; summary: string | null; deadline: string | null; organizer: string | null };
 
 const typeLabels: Record<Type, string> = { beasiswa: 'Beasiswa', magang: 'Magang', lowongan: 'Karier' };
+const dayNames = ['Senin', 'Selasa', 'Rabu', 'Kamis', 'Jumat', 'Sabtu', 'Minggu'];
+const runTone = { berhasil: 'green', kosong: 'amber', gagal: 'red', berjalan: 'sky', antre: 'neutral' } as const;
+const errorTypeLabels: Record<NonNullable<ScrapeRunRow['error_type']>, string> = { koneksi: 'Koneksi', http: 'Ditolak website', ai: 'AI', lainnya: 'Lainnya' };
+const wib = (value: string) => new Date(value).toLocaleString('id-ID', { timeZone: 'Asia/Jakarta', day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' }) + ' WIB';
 const inputClass = 'mt-1.5 h-10 w-full rounded-xl border border-black/10 px-3 text-[13.5px] font-normal outline-none focus:border-brand';
 const iconButton = 'flex size-8 shrink-0 items-center justify-center rounded-lg text-black/45 hover:bg-zinc-100 hover:text-ink';
 const dangerButton = 'flex size-8 shrink-0 items-center justify-center rounded-lg text-black/45 hover:bg-cta/5 hover:text-cta';
@@ -47,15 +53,143 @@ function FormActions({ processing, submitLabel, onCancel }: { processing: boolea
     );
 }
 
+type ScheduleData = { schedule: string; schedule_every: string; schedule_time: string; schedule_day: string };
+
+function ScheduleFields({ data, errors, setData }: { data: ScheduleData; errors: Partial<Record<keyof ScheduleData, string>>; setData: (key: keyof ScheduleData, value: string) => void }) {
+    return (
+        <div className="grid gap-3 sm:grid-cols-2">
+            <Field label="Jadwal" error={errors.schedule}>
+                <select value={data.schedule} onChange={(e) => setData('schedule', e.target.value)} className={inputClass}>
+                    <option value="mingguan">Mingguan (disarankan)</option>
+                    <option value="harian">Setiap hari</option>
+                    <option value="menit">Setiap beberapa menit</option>
+                </select>
+            </Field>
+            {data.schedule === 'menit' ? (
+                <Field label="Setiap (menit)" error={errors.schedule_every}>
+                    <input type="number" min={5} max={10080} value={data.schedule_every} onChange={(e) => setData('schedule_every', e.target.value)} placeholder="60" className={inputClass} />
+                </Field>
+            ) : (
+                <Field label="Jam (WIB)" error={errors.schedule_time}>
+                    <input type="time" value={data.schedule_time} onChange={(e) => setData('schedule_time', e.target.value)} className={inputClass} />
+                </Field>
+            )}
+            {data.schedule === 'mingguan' && (
+                <>
+                    <Field label="Hari" error={errors.schedule_day}>
+                        <select value={data.schedule_day} onChange={(e) => setData('schedule_day', e.target.value)} className={inputClass}>
+                            <option value="">Mulai dari sekarang</option>
+                            {dayNames.map((name, i) => (
+                                <option key={name} value={i + 1}>
+                                    {name}
+                                </option>
+                            ))}
+                        </select>
+                    </Field>
+                    <Field label="Setiap (minggu)" error={errors.schedule_every}>
+                        <input type="number" min={1} max={52} value={data.schedule_every} onChange={(e) => setData('schedule_every', e.target.value)} placeholder="1" className={inputClass} />
+                    </Field>
+                </>
+            )}
+            <p className="text-[11.5px] text-black/45 sm:col-span-2">Semua opsional. Kosong = seminggu sekali pukul 03.00 WIB (menit: 60).</p>
+        </div>
+    );
+}
+
+/** One schedule applied to every source of this menu at once; each source can still be changed on its own afterwards. */
+function ApplyScheduleForm({ type, count, onDone }: { type: Type; count: number; onDone: () => void }) {
+    const form = useForm({ schedule: 'mingguan', schedule_every: '', schedule_time: '', schedule_day: '1', all_menus: false });
+
+    const submit = (e: FormEvent) => {
+        e.preventDefault();
+        form.post(admin.scrapers.schedule.url(type), { preserveScroll: true, onSuccess: onDone });
+    };
+
+    return (
+        <form onSubmit={submit} className="space-y-3">
+            <p className="rounded-xl bg-surface px-3 py-2 text-[12px] leading-relaxed text-black/55">
+                Jadwal ini menimpa jadwal {count} sumber {typeLabels[type].toLowerCase()}. Setelahnya tiap sumber tetap bisa diatur sendiri lewat tombol ubah.
+            </p>
+            <ScheduleFields data={form.data} errors={form.errors} setData={(key, value) => form.setData(key, value)} />
+            <label className="flex items-center gap-2 text-[13px]">
+                <input type="checkbox" checked={form.data.all_menus} onChange={(e) => form.setData('all_menus', e.target.checked)} />
+                Terapkan juga ke semua menu (Beasiswa, Magang, Karier)
+            </label>
+            <FormActions processing={form.processing} submitLabel="Terapkan ke semua" onCancel={onDone} />
+        </form>
+    );
+}
+
+function duration(run: ScrapeRunRow) {
+    if (!run.finished_at) return null;
+    const seconds = Math.max(0, Math.round((new Date(run.finished_at).getTime() - new Date(run.started_at).getTime()) / 1000));
+    return seconds < 60 ? `${seconds} dtk` : `${Math.floor(seconds / 60)} mnt ${seconds % 60} dtk`;
+}
+
+function RunItem({ run, showSource }: { run: ScrapeRunRow; showSource?: boolean }) {
+    const took = duration(run);
+
+    return (
+        <li className="rounded-xl border border-black/5 bg-white p-3 text-[12.5px]">
+            <div className="flex flex-wrap items-center gap-2">
+                <Badge tone={runTone[run.status]}>{run.status}</Badge>
+                {run.error_type && <Badge tone="neutral">{errorTypeLabels[run.error_type]}</Badge>}
+                {showSource && run.source && <span className="font-medium break-words">{run.source.name}</span>}
+                <span className="text-black/45">
+                    {wib(run.started_at)} · {run.trigger === 'jadwal' ? 'otomatis' : 'manual'}
+                    {took && ` · ${took}`}
+                </span>
+            </div>
+            {(run.status === 'berhasil' || run.status === 'kosong') && (
+                <p className="mt-1 text-black/55">
+                    {run.item_count} item terbaca, {run.new_count} baru
+                </p>
+            )}
+            {run.error && <p className={`mt-1 break-words ${run.status === 'gagal' ? 'text-cta' : 'text-black/55'}`}>{run.error}</p>}
+        </li>
+    );
+}
+
+function RunHistory({ source }: { source: ScrapeSourceRow }) {
+    const [state, setState] = useState<{ loading: boolean; runs?: ScrapeRunRow[]; error?: string }>({ loading: true });
+
+    useEffect(() => {
+        fetch(admin.scrapers.runs.url(source.id), { headers: { Accept: 'application/json' } })
+            .then(async (r) => (r.ok ? setState({ loading: false, runs: (await r.json()).runs }) : setState({ loading: false, error: 'Riwayat gagal dimuat.' })))
+            .catch(() => setState({ loading: false, error: 'Koneksi terputus.' }));
+    }, [source.id]);
+
+    if (state.loading) return <p className="text-[13px] text-black/55">Memuat riwayat…</p>;
+    if (state.error) return <p className="text-[13px] text-cta">{state.error}</p>;
+    if (!state.runs?.length) return <p className="text-[13px] text-black/55">Sumber ini belum pernah dijalankan.</p>;
+
+    const failed = state.runs.filter((run) => run.status === 'gagal').length;
+
+    return (
+        <>
+            <p className="mb-3 text-[12.5px] text-black/55">
+                {state.runs.length} run terakhir · {failed} gagal · disimpan 90 hari
+            </p>
+            <ul className="max-h-[60vh] space-y-2 overflow-y-auto">
+                {state.runs.map((run) => (
+                    <RunItem key={run.id} run={run} />
+                ))}
+            </ul>
+        </>
+    );
+}
+
 function SourceForm({ type, source, onDone }: { type: Type; source?: ScrapeSourceRow; onDone: () => void }) {
     const form = useForm({
         name: source?.name ?? '',
         url: source?.url ?? '',
         keywords: source?.keywords ?? '',
         is_active: source?.is_active ?? true,
-        schedule: source?.schedule ?? 'harian',
+        schedule: source?.schedule ?? 'mingguan',
         schedule_every: source?.schedule_every ? String(source.schedule_every) : '',
         schedule_time: source?.schedule_time ?? '',
+        // New sources run weekly on Monday; older weekly sources without a day keep "every N weeks from now".
+        schedule_day: source ? (source.schedule_day ? String(source.schedule_day) : '') : '1',
     });
     const aiMode = form.data.url.trim() === '';
 
@@ -98,32 +232,7 @@ function SourceForm({ type, source, onDone }: { type: Type; source?: ScrapeSourc
                 <input type="checkbox" checked={form.data.is_active} onChange={(e) => form.setData('is_active', e.target.checked)} />
                 Aktif (jalan otomatis sesuai jadwal)
             </label>
-            {form.data.is_active && (
-                <div className="grid gap-3 sm:grid-cols-2">
-                    <Field label="Jadwal" error={form.errors.schedule}>
-                        <select value={form.data.schedule} onChange={(e) => form.setData('schedule', e.target.value as 'harian' | 'menit' | 'mingguan')} className={inputClass}>
-                            <option value="harian">Setiap hari</option>
-                            <option value="menit">Setiap beberapa menit</option>
-                            <option value="mingguan">Setiap beberapa minggu</option>
-                        </select>
-                    </Field>
-                    {form.data.schedule === 'menit' ? (
-                        <Field label="Setiap (menit)" error={form.errors.schedule_every}>
-                            <input type="number" min={5} max={10080} value={form.data.schedule_every} onChange={(e) => form.setData('schedule_every', e.target.value)} placeholder="60" className={inputClass} />
-                        </Field>
-                    ) : (
-                        <Field label="Jam (WIB)" error={form.errors.schedule_time}>
-                            <input type="time" value={form.data.schedule_time} onChange={(e) => form.setData('schedule_time', e.target.value)} className={inputClass} />
-                        </Field>
-                    )}
-                    {form.data.schedule === 'mingguan' && (
-                        <Field label="Setiap (minggu)" error={form.errors.schedule_every}>
-                            <input type="number" min={1} max={52} value={form.data.schedule_every} onChange={(e) => form.setData('schedule_every', e.target.value)} placeholder="1" className={inputClass} />
-                        </Field>
-                    )}
-                    <p className="text-[11.5px] text-black/45 sm:col-span-2">Semua opsional. Kosong = setiap hari pukul 03.00 WIB, 60 menit, atau 1 minggu.</p>
-                </div>
-            )}
+            {form.data.is_active && <ScheduleFields data={form.data} errors={form.errors} setData={(key, value) => form.setData(key, value)} />}
             <FormActions processing={form.processing} submitLabel={source ? 'Simpan perubahan' : 'Tambah sumber'} onCancel={onDone} />
         </form>
     );
@@ -272,10 +381,21 @@ function ConfirmDelete({ text, onCancel, onConfirm }: { text: ReactNode; onCance
     );
 }
 
-export default function ScrapersIndex({ type, sources, opportunities, filters, categories }: Props) {
+export default function ScrapersIndex({ type, sources, opportunities, filters, categories, runs, runStats }: Props) {
     const [editingSource, setEditingSource] = useState<ScrapeSourceRow | 'new' | null>(null);
     const [editingItem, setEditingItem] = useState<ManagedOpportunityRow | 'new' | null>(null);
     const [previewing, setPreviewing] = useState<ScrapeSourceRow | null>(null);
+    const [history, setHistory] = useState<ScrapeSourceRow | null>(null);
+    const [schedulingAll, setSchedulingAll] = useState(false);
+    const anyActive = sources.some((source) => source.active_run);
+
+    // While a run is queued or in progress, refresh sources and history so its result shows without a page reload.
+    useEffect(() => {
+        if (!anyActive) return;
+        const timer = window.setInterval(() => router.reload({ only: ['sources', 'runs', 'runStats'] }), 5000);
+
+        return () => window.clearInterval(timer);
+    }, [anyActive]);
     const [deleting, setDeleting] = useState<{ kind: 'source'; row: ScrapeSourceRow } | { kind: 'item'; row: ManagedOpportunityRow } | null>(null);
     const apply = useFilters(admin.scrapers.index.url(type), filters, ['opportunities', 'filters']);
     const label = typeLabels[type];
@@ -289,9 +409,16 @@ export default function ScrapersIndex({ type, sources, opportunities, filters, c
             <section>
                 <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
                     <h2 className="text-[15px] font-semibold">Sumber website</h2>
-                    <button type="button" onClick={() => setEditingSource('new')} className="flex items-center gap-1.5 rounded-xl bg-ink px-3.5 py-2 text-[13px] font-medium text-white">
-                        <Plus className="size-4" /> Tambah sumber
-                    </button>
+                    <div className="flex flex-wrap gap-2">
+                        {sources.length > 0 && (
+                            <button type="button" onClick={() => setSchedulingAll(true)} className="flex items-center gap-1.5 rounded-xl border border-black/10 bg-white px-3.5 py-2 text-[13px] font-medium hover:bg-zinc-50">
+                                <CalendarClock className="size-4" /> Atur jadwal semua
+                            </button>
+                        )}
+                        <button type="button" onClick={() => setEditingSource('new')} className="flex items-center gap-1.5 rounded-xl bg-ink px-3.5 py-2 text-[13px] font-medium text-white">
+                            <Plus className="size-4" /> Tambah sumber
+                        </button>
+                    </div>
                 </div>
                 {sources.length === 0 ? (
                     <Panel>
@@ -306,7 +433,14 @@ export default function ScrapersIndex({ type, sources, opportunities, filters, c
                                         <p className="font-medium break-words">{source.name}</p>
                                         <Badge tone={source.url ? 'sky' : 'brand'}>{source.url ? 'HTML' : 'Pencarian AI'}</Badge>
                                         {!source.is_active && <Badge>Nonaktif</Badge>}
-                                        {source.last_status && <Badge tone={source.last_status === 'berhasil' ? 'green' : 'red'}>{source.last_status}</Badge>}
+                                        {source.active_run ? (
+                                            <Badge tone={runTone[source.active_run]}>
+                                                <LoaderCircle className={`mr-1 size-3 ${source.active_run === 'berjalan' ? 'animate-spin' : ''}`} />
+                                                {source.active_run === 'berjalan' ? 'sedang berjalan' : 'dalam antrean'}
+                                            </Badge>
+                                        ) : (
+                                            source.last_status && <Badge tone={runTone[source.last_status as ScrapeRunRow['status']] ?? 'neutral'}>{source.last_status}</Badge>
+                                        )}
                                     </div>
                                     {source.url ? (
                                         <a href={source.url} target="_blank" rel="noopener noreferrer" className="block truncate text-[12px] text-black/45 hover:text-brand">
@@ -318,15 +452,14 @@ export default function ScrapersIndex({ type, sources, opportunities, filters, c
                                     {source.is_active && (
                                         <p className="mt-1.5 text-[12px] text-black/55">
                                             Jadwal: {source.schedule_label}
-                                            {source.next_run_at &&
-                                                ` · berikutnya ${new Date(source.next_run_at).toLocaleString('id-ID', { timeZone: 'Asia/Jakarta', day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' })} WIB`}
+                                            {source.next_run_at && ` · berikutnya ${wib(source.next_run_at)}`}
                                         </p>
                                     )}
                                     <p className="mt-1 text-[12px] text-black/55">
                                         {source.opportunities_count} data tersimpan
                                         {source.last_run_at && ` · terakhir jalan ${timeAgo(source.last_run_at)} (${source.last_count} item)`}
                                     </p>
-                                    {source.last_error && <p className="mt-1 text-[12px] break-words text-cta">{source.last_error}</p>}
+                                    {source.last_error && <p className={`mt-1 text-[12px] break-words ${source.last_status === 'gagal' ? 'text-cta' : 'text-amber-700'}`}>{source.last_error}</p>}
                                 </div>
                                 <div className="flex gap-1">
                                     <button type="button" aria-label={`Pratinjau ${source.name}`} title="Pratinjau" onClick={() => setPreviewing(source)} className={iconButton}>
@@ -335,11 +468,15 @@ export default function ScrapersIndex({ type, sources, opportunities, filters, c
                                     <button
                                         type="button"
                                         aria-label={`Jalankan ${source.name}`}
-                                        title="Jalankan"
+                                        title={source.active_run ? 'Sedang berjalan' : 'Jalankan'}
+                                        disabled={source.active_run !== null}
                                         onClick={() => router.post(admin.scrapers.run.url(source.id), {}, { preserveScroll: true })}
-                                        className={iconButton}
+                                        className={`${iconButton} disabled:cursor-not-allowed disabled:opacity-40`}
                                     >
                                         <Play className="size-4" />
+                                    </button>
+                                    <button type="button" aria-label={`Riwayat ${source.name}`} title="Riwayat" onClick={() => setHistory(source)} className={iconButton}>
+                                        <History className="size-4" />
                                     </button>
                                     <button type="button" aria-label={`Ubah ${source.name}`} title="Ubah" onClick={() => setEditingSource(source)} className={iconButton}>
                                         <Pencil className="size-4" />
@@ -351,6 +488,29 @@ export default function ScrapersIndex({ type, sources, opportunities, filters, c
                             </div>
                         ))}
                     </div>
+                )}
+            </section>
+
+            <section className="mt-8">
+                <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+                    <h2 className="text-[15px] font-semibold">Riwayat scraper</h2>
+                    <div className="flex flex-wrap gap-1.5 text-[12px]">
+                        <span className="text-black/45">7 hari terakhir:</span>
+                        <Badge tone="green">{runStats.berhasil ?? 0} berhasil</Badge>
+                        <Badge tone="amber">{runStats.kosong ?? 0} kosong</Badge>
+                        <Badge tone="red">{runStats.gagal ?? 0} gagal</Badge>
+                    </div>
+                </div>
+                {runs.length === 0 ? (
+                    <Panel>
+                        <EmptyState icon={History} title="Belum ada riwayat" text="Setiap kali scraper jalan, hasil dan alasan gagalnya tercatat di sini." />
+                    </Panel>
+                ) : (
+                    <ul className="space-y-2">
+                        {runs.map((run) => (
+                            <RunItem key={run.id} run={run} showSource />
+                        ))}
+                    </ul>
                 )}
             </section>
 
@@ -422,6 +582,14 @@ export default function ScrapersIndex({ type, sources, opportunities, filters, c
 
             <Modal open={previewing !== null} onClose={() => setPreviewing(null)} size="lg" title={`Pratinjau ${previewing?.name ?? ''}`}>
                 {previewing && <Preview key={previewing.id} source={previewing} />}
+            </Modal>
+
+            <Modal open={history !== null} onClose={() => setHistory(null)} size="lg" title={`Riwayat ${history?.name ?? ''}`}>
+                {history && <RunHistory key={history.id} source={history} />}
+            </Modal>
+
+            <Modal open={schedulingAll} onClose={() => setSchedulingAll(false)} title={`Atur jadwal semua sumber ${label.toLowerCase()}`}>
+                {schedulingAll && <ApplyScheduleForm type={type} count={sources.length} onDone={() => setSchedulingAll(false)} />}
             </Modal>
 
             <Modal open={deleting !== null} onClose={closeDelete} title={deleting?.kind === 'source' ? 'Hapus sumber' : 'Hapus data'}>

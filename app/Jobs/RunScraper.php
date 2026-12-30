@@ -4,6 +4,7 @@ namespace App\Jobs;
 
 use App\Enums\ReviewStatus;
 use App\Models\Opportunity;
+use App\Models\ScrapeRun;
 use App\Models\ScrapeSource;
 use App\Services\HermesClient;
 use DOMDocument;
@@ -12,7 +13,10 @@ use DOMNode;
 use DOMXPath;
 use Illuminate\Contracts\Queue\ShouldQueue;
 use Illuminate\Foundation\Queue\Queueable;
+use Illuminate\Http\Client\ConnectionException;
+use Illuminate\Http\Client\RequestException;
 use Illuminate\Support\Carbon;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Http;
 use Throwable;
 
@@ -28,12 +32,35 @@ class RunScraper implements ShouldQueue
     // AI searches can take minutes; keep the worker from killing the job early.
     public int $timeout = 600;
 
-    public function __construct(public ScrapeSource $source) {}
+    /** @param  'jadwal'|'manual'  $trigger */
+    public function __construct(public ScrapeSource $source, public string $trigger = 'manual', public ?int $runId = null) {}
+
+    /**
+     * Queue a run, logged as "antre" right away so admins see it before a worker picks it up.
+     * Returns false when the source already has a run queued or in progress.
+     *
+     * @param  'jadwal'|'manual'  $trigger
+     */
+    public static function enqueue(ScrapeSource $source, string $trigger = 'manual'): bool
+    {
+        if ($source->runs()->active()->exists()) {
+            return false;
+        }
+        $run = $source->runs()->create(['trigger' => $trigger, 'status' => 'antre', 'started_at' => now()]);
+        Cache::forget('admin.badges');
+        self::dispatch($source, $trigger, $run->id);
+
+        return true;
+    }
 
     public function handle(HermesClient $hermes): void
     {
+        $run = ($this->runId ? ScrapeRun::query()->find($this->runId) : null) ?? new ScrapeRun(['scrape_source_id' => $this->source->id, 'trigger' => $this->trigger]);
+        $run->fill(['status' => 'berjalan', 'started_at' => now()])->save();
+        Cache::forget('admin.badges');
         try {
             $items = self::scrape($this->source, $hermes);
+            $new = 0;
             foreach ($items as $item) {
                 $opportunity = Opportunity::query()->updateOrCreate(
                     ['scrape_source_id' => $this->source->id, 'source_url' => $item['url']],
@@ -46,14 +73,61 @@ class RunScraper implements ShouldQueue
                         'accepts_applications' => false,
                     ],
                 );
+                $new += (int) $opportunity->wasRecentlyCreated;
                 // Listings come from admin-curated sources, so they skip the moderation queue.
                 $opportunity->forceFill(['status' => ReviewStatus::Approved])->save();
             }
-            $this->source->forceFill(['last_status' => 'berhasil', 'last_error' => null, 'last_count' => count($items)]);
+            // An empty page is not an error, but usually means the site changed layout or renders with JavaScript.
+            $empty = $items === [];
+            $note = $empty ? ($this->source->url
+                ? 'Halaman terbaca tetapi tidak ada item yang dikenali. Kemungkinan struktur website berubah atau isinya dimuat lewat JavaScript.'
+                : 'AI tidak menemukan hasil untuk kata kunci ini. Coba perluas kata kuncinya.') : null;
+            $run->fill(['status' => $empty ? 'kosong' : 'berhasil', 'item_count' => count($items), 'new_count' => $new, 'error' => $note]);
+            $this->source->forceFill(['last_status' => $run->status, 'last_error' => $note, 'last_count' => count($items)]);
         } catch (Throwable $e) {
-            $this->source->forceFill(['last_status' => 'gagal', 'last_error' => str($e->getMessage())->limit(1000)->toString(), 'last_count' => 0]);
+            [$type, $message] = self::describeError($e, ! $this->source->url);
+            $run->fill(['status' => 'gagal', 'error_type' => $type, 'error' => $message]);
+            $this->source->forceFill(['last_status' => 'gagal', 'last_error' => $message, 'last_count' => 0]);
         }
+        $run->fill(['finished_at' => now()])->save();
         $this->source->forceFill(['last_run_at' => now()])->save();
+        Cache::forget('admin.badges');
+    }
+
+    /** The worker killed the job (timeout, crash): close the run it left open. */
+    public function failed(?Throwable $e): void
+    {
+        $message = $e ? self::describeError($e, ! $this->source->url)[1] : 'Job dihentikan oleh worker.';
+        $this->source->runs()->whereIn('status', ScrapeRun::ACTIVE)->update(['status' => 'gagal', 'error_type' => 'lainnya', 'error' => $message, 'finished_at' => now()]);
+        $this->source->forceFill(['last_status' => 'gagal', 'last_error' => $message, 'last_run_at' => now()])->save();
+        Cache::forget('admin.badges');
+    }
+
+    /**
+     * A category and a readable Indonesian reason for a failed run.
+     *
+     * @return array{0: 'koneksi'|'http'|'ai'|'lainnya', 1: string}
+     */
+    public static function describeError(Throwable $e, bool $ai = false): array
+    {
+        $detail = str($e->getMessage())->squish()->limit(600)->toString();
+        if ($e instanceof ConnectionException) {
+            return ['koneksi', 'Tidak bisa terhubung ke website (timeout, DNS, atau SSL bermasalah). Detail: '.$detail];
+        }
+        if ($e instanceof RequestException) {
+            $status = $e->response->status();
+            $reason = match (true) {
+                in_array($status, [401, 403], true) => 'Website menolak akses scraper (mungkin diblokir anti-bot atau butuh login)',
+                $status === 404 => 'Halaman tidak ditemukan, URL mungkin sudah berubah',
+                $status === 429 => 'Terlalu banyak permintaan, website membatasi akses sementara',
+                $status >= 500 => 'Server website sedang bermasalah',
+                default => 'Website membalas dengan error',
+            };
+
+            return ['http', "{$reason} (HTTP {$status})."];
+        }
+
+        return $ai ? ['ai', 'Pencarian AI gagal: '.$detail] : ['lainnya', $detail];
     }
 
     /** Polite, inviting fallback text for listings whose page gave no summary. */

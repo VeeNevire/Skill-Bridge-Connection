@@ -1,4 +1,4 @@
-import { usePage } from "@inertiajs/react";
+import { router, usePage } from "@inertiajs/react";
 import {
     BadgeCheck,
     BriefcaseBusiness,
@@ -16,6 +16,7 @@ import {
     Users,
 } from "lucide-react";
 import { MotionConfig } from "motion/react";
+import { useEffect } from "react";
 import type { ReactNode } from "react";
 import { DashboardLayout } from "@/components/dashboard/dashboard-layout";
 import type { NavItem } from "@/components/dashboard/dashboard-layout";
@@ -38,6 +39,7 @@ function timeAgo(iso: string) {
 }
 
 const statusTones = {
+    running: { dot: "bg-sky-500", ping: "bg-sky-400", title: "Scraper sedang berjalan" },
     ok: { dot: "bg-emerald-500", ping: "bg-emerald-400", title: "Semua layanan normal" },
     warn: { dot: "bg-amber-500", ping: "bg-amber-400", title: "Ada laporan terbuka" },
     error: { dot: "bg-cta", ping: "bg-cta/60", title: "Scraper bermasalah" },
@@ -49,12 +51,25 @@ function SystemStatusCard({ collapsed }: { collapsed: boolean }) {
     const failing = badges?.scraperFailing ?? 0;
     const reports = badges?.reports ?? 0;
     const queue = (badges?.verification ?? 0) + (badges?.moderation ?? 0);
-    const tone = statusTones[failing > 0 ? "error" : reports > 0 ? "warn" : "ok"];
+    const running = badges?.scraperRunning ?? [];
+    const queued = badges?.scraperQueued ?? 0;
+    const active = running.length > 0 || queued > 0;
+    const tone = statusTones[failing > 0 ? "error" : active ? "running" : reports > 0 ? "warn" : "ok"];
     const lines = [
+        running.length > 0 && `Sedang jalan: ${running.join(", ")}`,
+        queued > 0 && `${queued} scraper dalam antrean`,
         failing > 0 && `${failing} sumber scraper gagal saat terakhir dijalankan`,
         reports > 0 && `${reports} laporan perlu ditindaklanjuti`,
         queue > 0 && `${queue} item menunggu tinjauan`,
     ].filter((line): line is string => Boolean(line));
+
+    // While a scraper is queued or running, refresh the card so it clears itself when the run ends.
+    useEffect(() => {
+        if (!active) return;
+        const timer = window.setInterval(() => router.reload({ only: ["adminBadges"] }), 5000);
+
+        return () => window.clearInterval(timer);
+    }, [active]);
 
     const dot = (
         <span className="relative flex size-2 shrink-0">

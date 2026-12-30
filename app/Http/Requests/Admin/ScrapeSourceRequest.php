@@ -2,9 +2,7 @@
 
 namespace App\Http\Requests\Admin;
 
-use Illuminate\Foundation\Http\FormRequest;
-
-class ScrapeSourceRequest extends FormRequest
+class ScrapeSourceRequest extends ScrapeScheduleRequest
 {
     /**
      * @return array<string, mixed>
@@ -17,10 +15,7 @@ class ScrapeSourceRequest extends FormRequest
             'url' => ['nullable', 'url:http,https', 'max:500'],
             'keywords' => ['nullable', 'required_without:url', 'string', 'max:500'],
             'is_active' => ['boolean'],
-            // All optional: no schedule means daily at 03:00 WIB.
-            'schedule' => ['nullable', 'in:harian,menit,mingguan'],
-            'schedule_every' => ['nullable', 'integer', $this->input('schedule') === 'mingguan' ? 'between:1,52' : 'between:5,10080'],
-            'schedule_time' => ['nullable', 'date_format:H:i'],
+            ...parent::rules(),
         ];
     }
 
@@ -32,9 +27,16 @@ class ScrapeSourceRequest extends FormRequest
         return [
             'name.required' => 'Nama sumber wajib diisi.',
             'url.url' => 'URL harus diawali http:// atau https://.',
-            'schedule_every.between' => $this->input('schedule') === 'mingguan' ? 'Isi antara 1 dan 52 minggu.' : 'Isi antara 5 dan 10080 menit.',
-            'schedule_time.date_format' => 'Format jam HH:MM, contoh 07:30.',
             'keywords.required_without' => 'Isi kata kunci pencarian AI jika URL website dikosongkan.',
+            ...parent::messages(),
         ];
+    }
+
+    /**
+     * @return array<string, mixed>
+     */
+    public function source(): array
+    {
+        return [...$this->safe()->except(['schedule', 'schedule_every', 'schedule_time', 'schedule_day']), ...$this->schedule()];
     }
 }

@@ -41,6 +41,10 @@ export type AdminBadges = {
     scraperFailing: number;
     /** Most recent run of any source, as an ISO 8601 timestamp. */
     scraperLastRunAt: string | null;
+    /** Names of sources whose scraper is running right now. */
+    scraperRunning: string[];
+    /** Runs waiting for a queue worker. */
+    scraperQueued: number;
 };
 
 export type UserStats = {
@@ -139,6 +143,7 @@ export type ScrapeSourceRow = {
     schedule: "harian" | "menit" | "mingguan" | null;
     schedule_every: number | null;
     schedule_time: string | null;
+    schedule_day: number | null;
     next_run_at: string | null;
     schedule_label: string;
     last_run_at: string | null;
@@ -146,6 +151,22 @@ export type ScrapeSourceRow = {
     last_error: string | null;
     last_count: number;
     opportunities_count: number;
+    /** Status of an unfinished run, if one is queued or in progress. */
+    active_run: "antre" | "berjalan" | null;
+};
+
+export type ScrapeRunRow = {
+    id: number;
+    scrape_source_id: number;
+    trigger: "jadwal" | "manual";
+    status: "antre" | "berjalan" | "berhasil" | "kosong" | "gagal";
+    item_count: number;
+    new_count: number;
+    error_type: "koneksi" | "http" | "ai" | "lainnya" | null;
+    error: string | null;
+    started_at: string;
+    finished_at: string | null;
+    source?: { id: number; name: string };
 };
 
 export type ManagedOpportunityRow = {

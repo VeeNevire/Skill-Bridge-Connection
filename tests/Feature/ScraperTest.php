@@ -5,10 +5,12 @@ use App\Enums\ReviewStatus;
 use App\Jobs\RunScraper;
 use App\Models\Opportunity;
 use App\Models\Organization;
+use App\Models\ScrapeRun;
 use App\Models\ScrapeSource;
 use App\Models\User;
 use App\Services\HermesClient;
 use Illuminate\Support\Carbon;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Queue;
 use Inertia\Testing\AssertableInertia as Assert;
@@ -83,7 +85,75 @@ test('scraper records failures instead of throwing', function () {
 
     runScraper($source);
 
-    expect($source->fresh())->last_status->toBe('gagal')->last_error->not->toBeNull();
+    expect($source->fresh())->last_status->toBe('gagal')->last_error->toContain('HTTP 500');
+    expect($source->runs()->sole())->status->toBe('gagal')->error_type->toBe('http')->trigger->toBe('manual')->finished_at->not->toBeNull();
+});
+
+test('every run is logged with counts, and empty pages are flagged', function () {
+    Http::fakeSequence('contoh.test/*')->push(LISTING_HTML)->push(LISTING_HTML)->push('<html><body><p>kosong</p></body></html>')->push('', 403);
+    $source = scrapeSource();
+
+    runScraper($source);
+    runScraper($source);
+    runScraper($source);
+    runScraper($source);
+
+    $runs = $source->runs()->orderBy('id')->get();
+    expect($runs->pluck('status')->all())->toBe(['berhasil', 'berhasil', 'kosong', 'gagal'])
+        ->and($runs->pluck('new_count')->all())->toBe([2, 0, 0, 0])
+        ->and($runs[2]->error)->toContain('struktur website')
+        ->and($runs[3]->error)->toContain('menolak akses');
+
+    $admin = User::factory()->admin()->create();
+    $this->actingAs($admin)->getJson(route('admin.scrapers.runs', $source))->assertOk()->assertJsonCount(4, 'runs');
+    $this->actingAs($admin)->get(route('admin.scrapers.index', 'beasiswa'))->assertInertia(fn (Assert $page) => $page->has('runs', 4)->where('runStats.gagal', 1));
+});
+
+test('queued and running scrapers show in the admin status card', function () {
+    Queue::fake();
+    Http::fake(['contoh.test/*' => Http::response(LISTING_HTML)]);
+    $admin = User::factory()->admin()->create();
+    $source = scrapeSource();
+
+    $this->actingAs($admin)->post(route('admin.scrapers.run', $source))->assertRedirect();
+    $this->actingAs($admin)->post(route('admin.scrapers.run', $source))->assertSessionHas('success', fn ($m) => str_contains($m, 'masih berjalan'));
+    Queue::assertPushed(RunScraper::class, 1);
+    $run = $source->runs()->sole();
+    expect($run->status)->toBe('antre');
+
+    $this->actingAs($admin)->get(route('admin.scrapers.index', 'beasiswa'))->assertInertia(fn (Assert $page) => $page
+        ->where('adminBadges.scraperQueued', 1)->where('sources.0.active_run', 'antre'));
+
+    $run->update(['status' => 'berjalan']);
+    Cache::forget('admin.badges'); // the job does this when a worker picks the run up
+    $this->actingAs($admin)->get(route('admin.dashboard'))->assertInertia(fn (Assert $page) => $page->where('adminBadges.scraperRunning', ['Info Beasiswa']));
+
+    (new RunScraper($source, 'manual', $run->id))->handle(app(HermesClient::class));
+    expect($run->fresh()->status)->toBe('berhasil')->and($source->runs()->count())->toBe(1);
+    $this->actingAs($admin)->get(route('admin.dashboard'))->assertInertia(fn (Assert $page) => $page->where('adminBadges.scraperRunning', [])->where('adminBadges.scraperQueued', 0));
+
+    // A run left open by a crashed worker stops blocking after an hour.
+    ScrapeRun::query()->create(['scrape_source_id' => $source->id, 'trigger' => 'manual', 'status' => 'berjalan', 'started_at' => now()->subHours(2)]);
+    expect(RunScraper::enqueue($source))->toBeTrue();
+});
+
+test('admins apply one schedule to every source of a menu or all menus', function () {
+    $this->travelTo(Carbon::parse('2026-11-10 10:00', 'UTC')); // Tuesday 17:00 WIB
+    $admin = User::factory()->admin()->create();
+    $a = scrapeSource(['schedule' => 'harian']);
+    $b = scrapeSource(['name' => 'B', 'schedule' => 'menit', 'schedule_every' => 15]);
+    $magang = scrapeSource(['name' => 'M', 'type' => 'magang', 'schedule' => 'harian']);
+
+    $this->actingAs($admin)->post(route('admin.scrapers.schedule', 'beasiswa'), ['schedule' => 'mingguan', 'schedule_day' => 1, 'schedule_time' => '06:00', 'schedule_every' => 1])->assertSessionHasNoErrors();
+
+    foreach ([$a, $b] as $source) {
+        expect($source->fresh())->scheduleLabel()->toBe('Setiap Senin pukul 06:00')
+            ->next_run_at->toDateTimeString()->toBe('2026-11-15 23:00:00'); // Monday 06:00 WIB
+    }
+    expect($magang->fresh()->schedule)->toBe('harian');
+
+    $this->actingAs($admin)->post(route('admin.scrapers.schedule', 'beasiswa'), ['schedule' => 'harian', 'schedule_time' => '07:00', 'all_menus' => true])->assertSessionHasNoErrors();
+    expect($magang->fresh())->scheduleLabel()->toBe('Setiap hari pukul 07:00')->schedule_day->toBeNull();
 });
 
 test('admins manage sources per menu', function () {
@@ -150,10 +220,16 @@ test('assistant reports hermes outages', function () {
     $this->actingAs(User::factory()->create())->postJson(route('catalog.ask'), ['question' => 'magang IT'])->assertStatus(503)->assertJsonStructure(['message']);
 });
 
-test('schedules default to daily 03:00 wib and support minutes and weeks', function () {
+test('schedules default to weekly 03:00 wib and support days, minutes and weeks', function () {
     $this->travelTo(Carbon::parse('2026-11-10 10:00', 'UTC')); // 17:00 WIB
 
-    expect(scrapeSource()->next_run_at->toDateTimeString())->toBe('2026-11-10 20:00:00'); // 03:00 WIB tomorrow
+    $default = scrapeSource();
+    expect($default->next_run_at->toDateTimeString())->toBe('2026-11-10 20:00:00') // 03:00 WIB tomorrow
+        ->and($default->nextRunAfter(Carbon::parse('2026-11-10 20:00', 'UTC'))->toDateTimeString())->toBe('2026-11-17 20:00:00')
+        ->and($default->scheduleLabel())->toBe('Setiap 1 minggu pukul 03:00');
+    $friday = scrapeSource(['name' => 'Jumat', 'schedule' => 'mingguan', 'schedule_day' => 5]);
+    expect($friday->next_run_at->toDateTimeString())->toBe('2026-11-12 20:00:00') // Friday 03:00 WIB
+        ->and($friday->nextRunAfter(Carbon::parse('2026-11-12 20:00', 'UTC'))->toDateTimeString())->toBe('2026-11-19 20:00:00');
     $daily = scrapeSource(['name' => 'Pagi', 'schedule' => 'harian', 'schedule_time' => '18:30']);
     expect($daily->next_run_at->toDateTimeString())->toBe('2026-11-10 11:30:00');
     $minutes = scrapeSource(['name' => 'Menit', 'schedule' => 'menit', 'schedule_every' => 15]);

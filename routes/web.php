@@ -133,6 +133,8 @@ Route::middleware(['auth', 'active', 'admin'])->prefix('admin')->name('admin.')-
             Route::delete('sumber/{scrapeSource}', 'destroy')->name('destroy');
             Route::post('sumber/{scrapeSource}/jalankan', 'run')->name('run');
             Route::post('sumber/{scrapeSource}/pratinjau', 'preview')->name('preview');
+            Route::get('sumber/{scrapeSource}/riwayat', 'runs')->name('runs');
+            Route::post('{type}/jadwal', 'applySchedule')->whereIn('type', Admin\ScrapeSourceController::TYPES)->name('schedule');
         });
         Route::post('{type}/peluang', [Admin\OpportunityController::class, 'store'])->whereIn('type', Admin\ScrapeSourceController::TYPES)->name('opportunities.store');
         Route::patch('peluang/{opportunity}', [Admin\OpportunityController::class, 'update'])->name('opportunities.update');
